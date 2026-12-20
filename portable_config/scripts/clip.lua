@@ -129,7 +129,7 @@ local function choices(kind)
 		if kind == 'sub' and t.external and t['external-filename'] then
 			list[#list + 1] = {label = track_label(t), value = 'e:' .. t['external-filename'], file = t['external-filename']}
 		elseif not t.external and t['ff-index'] then
-			list[#list + 1] = {label = track_label(t), value = 'i:' .. t['ff-index'], index = t['ff-index']}
+			list[#list + 1] = {label = track_label(t), value = 'i:' .. t['ff-index'], index = t['ff-index'], codec = t.codec}
 		end
 	end
 	return list
@@ -400,11 +400,108 @@ local function keyframe_before(path, time)
 	return keyframe or time
 end
 
+-- mov_text (the mp4 subtitle codec) cannot be stored in matroska, so
+-- smartcut drops it and the track is extracted to srt and clipped here
+local function is_mov_text(subs)
+	return subs.value:sub(1, 2) == 'i:' and subs.codec == 'mov_text'
+end
+
+local function extract_sub(path, index, tmp)
+	return mp.command_native({
+		name = 'subprocess', playback_only = false, capture_stdout = true, capture_stderr = true,
+		args = {'ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
+			'-i', path, '-map', '0:' .. index, '-c:s', 'srt', tmp},
+	})
+end
+
+local function parse_srt_time(text)
+	local h, m, s, ms = text:match('^(%d+):(%d+):(%d+)[,.](%d+)$')
+	if not h then return nil end
+	return ((tonumber(h) * 60 + tonumber(m)) * 60 + tonumber(s)) * 1000 + tonumber(ms)
+end
+
+local function format_srt_time(ms)
+	ms = math.max(0, math.floor(ms + 0.5))
+	local h = math.floor(ms / 3600000)
+	local m = math.floor(ms % 3600000 / 60000)
+	local s = math.floor(ms % 60000 / 1000)
+	return string.format('%02d:%02d:%02d,%03d', h, m, s, ms % 1000)
+end
+
+-- trim the cues to [start_ms, stop_ms] and move them to 0, the way smartcut
+-- trims the subtitles it muxes itself; returns the number of cues kept
+local function clip_srt_file(path, start_ms, stop_ms)
+	local f = io.open(path, 'r')
+	if not f then return 0 end
+	local data = (f:read('*a') or ''):gsub('\r\n', '\n'):gsub('\r', '\n')
+	f:close()
+	local blocks, cur = {}, {}
+	for line in (data .. '\n'):gmatch('([^\n]*)\n') do
+		if line:match('^%s*$') then
+			if #cur > 0 then
+				blocks[#blocks + 1] = cur
+				cur = {}
+			end
+		else
+			cur[#cur + 1] = line
+		end
+	end
+	if #cur > 0 then blocks[#blocks + 1] = cur end
+
+	local out, n = {}, 0
+	for _, block in ipairs(blocks) do
+		local timing_i, a, b
+		for i, line in ipairs(block) do
+			if line:find('-->', 1, true) then
+				local s1, s2 = line:match('^%s*(%S+)%s+%-%->%s+(%S+)')
+				a = s1 and parse_srt_time(s1)
+				b = s2 and parse_srt_time(s2)
+				timing_i = i
+				break
+			end
+		end
+		if timing_i and a and b then
+			local s = math.max(a, start_ms)
+			local e = math.min(b, stop_ms)
+			if e > s then
+				n = n + 1
+				out[#out + 1] = tostring(n)
+				out[#out + 1] = format_srt_time(s - start_ms) .. ' --> ' .. format_srt_time(e - start_ms)
+				for i = timing_i + 1, #block do out[#out + 1] = block[i] end
+				out[#out + 1] = ''
+			end
+		end
+	end
+	f = io.open(path, 'w')
+	if not f then return 0 end
+	f:write(table.concat(out, '\n'))
+	if n > 0 then f:write('\n') end
+	f:close()
+	return n
+end
+
+-- extract a mov_text track to a temporary srt clipped to [start, stop]
+local function mov_text_file(path, index, folder, start, stop)
+	local tmp = string.format('%s/.clip-%d-%d.srt', folder, os.time(), math.random(1, 1000000))
+	local res = extract_sub(path, index, tmp)
+	if not res or res.status ~= 0 then
+		os.remove(tmp)
+		return nil, error_text(res, 'cannot extract subtitles')
+	end
+	local start_ms = math.floor(start * 1000 + 0.5)
+	local stop_ms = math.floor(stop * 1000 + 0.5)
+	if clip_srt_file(tmp, start_ms, stop_ms) == 0 then
+		os.remove(tmp)
+		return nil
+	end
+	return tmp
+end
+
 -- the exact mode: smartcut re-encodes the GOPs that touch the cut points,
 -- everything between them is copied. audio is left out there and cut here
 -- with flac, which trims it sample-exactly, and the subtitles come from the
 -- smartcut result
-local function mux_exact(path, start, stop, temp, out)
+local function mux_exact(path, start, stop, temp, out, sub_file)
 	local duration = string.format('%.3f', stop - start)
 	local args = {'ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'error', '-y', '-i', temp}
 	local inputs = 1
@@ -426,17 +523,24 @@ local function mux_exact(path, start, stop, temp, out)
 	end
 
 	local subs = chosen('sub')
-	if subs.value:sub(1, 2) == 'e:' then
+	if sub_file then
+		args[#args + 1] = '-i'
+		args[#args + 1] = sub_file
+		maps[#maps + 1] = inputs .. ':s:0'
+		inputs = inputs + 1
+	elseif subs.value:sub(1, 2) == 'e:' then
 		for _, a in ipairs({'-ss', string.format('%.3f', start), '-t', duration, '-i', subs.file}) do
 			args[#args + 1] = a
 		end
 		maps[#maps + 1] = inputs .. ':s:0'
-	elseif subs.value ~= 'none' then
+		inputs = inputs + 1
+	elseif subs.value ~= 'none' and not is_mov_text(subs) then
 		local n = 0
 		for _, t in ipairs(tracks('sub')) do
 			if not t.external then
 				if t['ff-index'] == subs.index then break end
-				n = n + 1
+				-- smartcut skips subtitle codecs the mkv container cannot hold
+				if t.codec ~= 'mov_text' then n = n + 1 end
 			end
 		end
 		maps[#maps + 1] = '0:s:' .. n
@@ -462,6 +566,7 @@ local function mux_exact(path, start, stop, temp, out)
 		name = 'subprocess', args = args, capture_stdout = true, capture_stderr = true, playback_only = false,
 	}, function(success, res, err)
 		os.remove(temp)
+		if sub_file then os.remove(sub_file) end
 		if success and res and res.status == 0 then
 			notify('Clip saved: ' .. pretty_path(out), 6)
 		else
@@ -471,8 +576,8 @@ local function mux_exact(path, start, stop, temp, out)
 end
 
 local function cut_exact(path, start, stop, out)
-	local temp = string.format('%s/.clip-%d-%d.mkv', out:match('^(.*)/[^/]*$'),
-		os.time(), math.random(1, 1000000))
+	local folder = out:match('^(.*)/[^/]*$')
+	local temp = string.format('%s/.clip-%d-%d.mkv', folder, os.time(), math.random(1, 1000000))
 	local args = {
 		o.smartcut, path, temp,
 		'--keep', string.format('%.3f,%.3f', start, stop),
@@ -488,7 +593,18 @@ local function cut_exact(path, start, stop, out)
 			notify('Clip: smartcut failed: ' .. error_text(res, err), 10)
 			return
 		end
-		mux_exact(path, start, stop, temp, out)
+		local subs = chosen('sub')
+		local sub_file
+		if is_mov_text(subs) then
+			local err_text
+			sub_file, err_text = mov_text_file(path, subs.index, folder, start, stop)
+			if err_text then
+				os.remove(temp)
+				notify('Clip: ffmpeg failed: ' .. err_text, 10)
+				return
+			end
+		end
+		mux_exact(path, start, stop, temp, out, sub_file)
 	end)
 end
 
@@ -535,6 +651,7 @@ local function cut()
 	local seek = keyframe_before(path, start)
 	local args = {'ffmpeg', '-hide_banner', '-nostdin', '-loglevel', 'error', '-y', '-ss', tostring(seek), '-i', path}
 	local maps = {}
+	local inputs = 1
 	local video
 	for _, t in ipairs(tracks('video')) do
 		if not t.image and t['ff-index'] then
@@ -548,14 +665,31 @@ local function cut()
 	if audio.value ~= 'none' then maps[#maps + 1] = '0:' .. audio.index end
 
 	local subs = chosen('sub')
+	local sub_file
 	if subs.value:sub(1, 2) == 'e:' then
 		args[#args + 1] = '-ss'
 		args[#args + 1] = tostring(seek)
 		args[#args + 1] = '-i'
 		args[#args + 1] = subs.file
-		maps[#maps + 1] = '1:s:0'
+		maps[#maps + 1] = inputs .. ':s:0'
+		inputs = inputs + 1
 	elseif subs.value ~= 'none' then
-		maps[#maps + 1] = '0:' .. subs.index
+		if is_mov_text(subs) then
+			local err_text
+			sub_file, err_text = mov_text_file(path, subs.index, folder, seek, stop)
+			if err_text then
+				notify('Clip: ffmpeg failed: ' .. err_text, 10)
+				return
+			end
+			if sub_file then
+				args[#args + 1] = '-i'
+				args[#args + 1] = sub_file
+				maps[#maps + 1] = inputs .. ':s:0'
+				inputs = inputs + 1
+			end
+		else
+			maps[#maps + 1] = '0:' .. subs.index
+		end
 	end
 	-- attached fonts and the like, so ass subtitles keep their look
 	maps[#maps + 1] = '0:t?'
@@ -581,6 +715,7 @@ local function cut()
 	mp.command_native_async({
 		name = 'subprocess', args = args, capture_stdout = true, capture_stderr = true, playback_only = false,
 	}, function(success, res, err)
+		if sub_file then os.remove(sub_file) end
 		if success and res and res.status == 0 then
 			notify('Clip saved: ' .. pretty_path(out), 6)
 		else

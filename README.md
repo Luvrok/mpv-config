@@ -85,7 +85,8 @@ the XDG videos folder is used; `script-opts/clip.conf` can pin another one
 (`output_folder`), the name is `%n_%s-%e.mkv`.
 
 The output is always `.mkv`: it holds any codec the source has, subtitle
-formats and their fonts included.
+formats and their fonts included. The mp4 `mov_text` subtitle codec cannot
+live in matroska, so it is converted to srt and clipped to the cut.
 
 ## Profiles
 
