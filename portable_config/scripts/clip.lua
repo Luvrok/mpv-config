@@ -148,9 +148,10 @@ local function current_value(kind)
 	return 'none'
 end
 
+-- audio starts from mpv's selected track, subtitles default to none
 local function chosen(kind)
 	if not sel[kind] then
-		local wanted = current_value(kind)
+		local wanted = kind == 'sub' and 'none' or current_value(kind)
 		for _, c in ipairs(choices(kind)) do
 			if c.value == wanted then sel[kind] = c end
 		end

@@ -69,9 +69,10 @@ is a menu entry without a key.
 ## Clips
 
 `c` opens the clip menu. `s` and `e` take the current time as the start and
-the end, `Esc` closes. The audio and the subtitles start from the tracks mpv
-has selected at that moment; the menu cycles them, `none` included, so a clip
-can have no sound or no subtitles. Enter on "Create clip" runs the cut.
+the end, `Esc` closes. The audio starts from the track mpv has selected at
+that moment; subtitles start with `none` and can be picked in the menu. The
+menu cycles both, `none` included, so a clip can have no sound or no
+subtitles. Enter on "Create clip" runs the cut.
 
 `Mode` picks how it cuts:
 
